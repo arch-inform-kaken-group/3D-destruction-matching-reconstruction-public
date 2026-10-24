@@ -1,0 +1,2 @@
+_target_: assembly.models.search.ANNCURCrossEncoder
+feat_dim: 64

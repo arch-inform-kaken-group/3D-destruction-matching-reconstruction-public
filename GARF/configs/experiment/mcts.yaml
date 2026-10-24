@@ -1,0 +1,53 @@
+# @package _global_
+defaults:
+  - override /model: denoiser_flow_matching
+  - override /loggers: csv
+
+project_name: "GARF_Search_MCTS"
+experiment_name: "eval_mcts_${now:%Y-%m-%d_%H-%M-%S}"
+tags:
+  - search
+  - mcts
+  - anncur
+  - tree_search
+
+# GARF reconstruction checkpoint
+ckpt_path: output/GARF.ckpt
+
+# Tree-search first-pose checkpoint
+search_ckpt: search_checkpoints/mcts/best.ckpt
+
+# ANNCUR cross-encoder checkpoint used by MCTS
+anncur_ckpt: search_checkpoints/anncur/best.ckpt
+
+# MCTS parameters
+beam_width: 5
+max_depth: 5
+
+# ANNCUR / tree score fusion
+# Options:
+#   weighted
+#   product
+#   anncur_only
+#   tree_only
+score_fusion: weighted
+anncur_weight: 0.7
+
+# How to aggregate ANNCUR scores when the assembly has multiple fragments.
+# Options:
+#   mean
+#   max
+#   min
+anncur_aggregation: mean
+
+# Use ANNCUR to prune candidates before pose estimation.
+# Set to -1 to evaluate all candidates with the tree pose head.
+anncur_candidate_top_k: 8
+
+# Stochastic exploration
+mc_dropout: true
+feature_noise_std: 0.02
+flow_init_noise: 0.03
+
+# Trace saving
+trace_save_dir: traces

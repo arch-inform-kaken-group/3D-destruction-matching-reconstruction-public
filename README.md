@@ -55,17 +55,11 @@ test inference is run on 10 held-out pots, and render reconstruction videos.
 
 </br>
 
-## **Pipeline & architecture diagrams:**
-
-<p align="center">
-  <img src="media/destruction_pipeline.png" alt="Destruction Pipeline" width="48%" />
-  <img src="media/garf_model_architecture.png" alt="GARF Model Architecture" width="48%" />
-</p>
-
 # Usage
 
-## 1. RTX4070Ti Environment (GARF-recommended: `uv`)
+## 1. Environment Setup
 
+Install dependencies using `uv` and activate the environment:
 ```bash
 curl -LsSf https://astral.sh/uv/install.sh | sh
 cd GARF
@@ -73,62 +67,60 @@ uv sync                 # base deps
 uv sync --extra post    # flash-attn, pytorch3d, torch-scatter, torch-cluster
 source .venv/bin/activate
 ```
+*Place the base `GARF.ckpt` in `GARF/output/`.*
 
-Place the checkpoint [GARF.ckpt](https://github.com/ai4ce/GARF/tree/main#-model-zoo):
-```text
-GARF/output/GARF.ckpt      # bundles PTv3 feature extractor + Flow-Matching model
-```
+## 2. Base Pipeline (LoRA Fine-Tuning & Inference)
 
-## 2. LoRA Fine-Tuning
-
-Training reads intact meshes from `pottery/` directly — no preprocessing step.
-
+Train the LoRA adapters on the 75 training pots and run inference on the 10 held-out pots.
 ```bash
 cd GARF
 chmod +x scripts/train_jomon.sh scripts/infer_jomon.sh
-bash scripts/train_jomon.sh      # defaults: POTTERY_DIR=../pottery, GARF_CKPT=output/GARF.ckpt
+
+# Train LoRA (Outputs to logs/GARF-Jomon/<run>/checkpoints/last.ckpt)
+bash scripts/train_jomon.sh      
+
+# Run Flow-Matching Inference (Outputs to logs/GARF-Jomon/<run>/json_results/)
+bash scripts/infer_jomon.sh      
 ```
 
-- **Train split:** first 75 objects (sorted). **Held-out:** last 10 (sorted).
-- **Output:** `logs/GARF-Jomon/<run>/checkpoints/last.ckpt`.
+## 3. Fragment Search Experiments (ANNCUR & MCTS)
 
-<details>
-<summary><i>Raw command</i></summary>
+Train and evaluate the fragment search models. This pipeline freezes the GARF PointTransformerV3 backbone and trains the search heads to guide assembly.
 
 ```bash
-python train.py experiment=jomon_finetune data.pottery_dir=../pottery \
-    ckpt_path=output/GARF.ckpt finetuning=true \
-    model.feature_extractor_ckpt=null trainer.devices=[0]
+# Make search scripts executable
+chmod +x scripts/train_search.sh scripts/eval_anncur.sh scripts/eval_mcts.sh scripts/viz_traces.sh
+
+# 1. Train ANNCUR (Cross-Encoder) and MCTS (Tree Search) heads
+bash scripts/train_search.sh
+
+# 2. Evaluate Exp 1: ANNCUR (Search-then-Assemble)
+# Ranks fragments against the reference, selects Top-K, and runs Flow Matching.
+bash scripts/eval_anncur.sh
+
+# 3. Evaluate Exp 2: MCTS (Tree Search + Consensus)
+# Runs stochastic beam search, uses ANNCUR to prune, predicts first poses, 
+# and isolates fragments via consensus voting before Flow Matching.
+bash scripts/eval_mcts.sh
 ```
-</details>
+*Both evaluation scripts save full execution traces (scores, beam paths, poses) to the `traces/` directory.*
 
-## 3. Inference on the 10 Held-Out Objects
+## 4. Search Trace Visualization
 
-Base `GARF.ckpt` + your LoRA checkpoint → two-session flow matching.
-Inference uses a **fixed seed** per object so fractures are reproducible.
-
+Visualize the MCTS beam search trees, progressive assembly animations, and final consensus results.
 ```bash
-bash scripts/infer_jomon.sh
+# Generates tree topology diagrams (PNG), assembly progress (GIF), and 3D rotations (MP4)
+bash scripts/viz_traces.sh
 ```
+*Outputs are saved to `viz_output/mcts/` and `viz_output/anncur/`.*
 
-**Results:** `logs/GARF-Jomon/<run>/json_results/*.json`
+## 5. Animation & Collage Rendering (Optional)
 
-## 4. Generate Visuals for Animation
-
+Generate the final destructed meshes and render the 3x3 collage videos.
 ```bash
+# 1. Destruct intact meshes into fragments
 python src/destruct.py -i pottery -o fragmented_v1 -n 8 --num-samples 50000 --seed 42
-```
 
-## 5. Animation + Collage Rendering
-
-```bash
-python -m venv .venv-anim
-# Windows: .venv-anim\Scripts\activate | Linux/macOS: source .venv-anim/bin/activate
-pip install numpy scipy trimesh "imageio[ffmpeg]" pillow torch
-
-# Render MP4s AND build the 3x3 collage GIF
+# 2. Render MP4s and build the collage GIF
 python src/render_local.py --jomon_data ./GARF/fragmented_v1 --results ./GARF/logs/GARF-Jomon/jomon_infer/version_0/json_results --out ./animations --device cuda
-
-# (Optional) rebuild the collage later without re-rendering
-python src/render_local.py --collage_only --out ./animations --cell 280
 ```
