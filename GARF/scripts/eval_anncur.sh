@@ -1,14 +1,16 @@
 #!/bin/bash
 export HYDRA_FULL_ERROR=1
 
-DATA_ROOT="../breaking_bad_vol.hdf5"
+# Jomon pottery directory
+POTTERY_DIR="../pottery"
 GARF_CKPT="output/GARF.ckpt"
 SEARCH_CKPT="search_checkpoints/anncur/best.ckpt"
 TRACE_DIR="traces"
 
+echo "=== Evaluating ANNCUR Search-then-Assemble on Jomon Pottery ==="
 python eval_anncur.py \
-    experiment=anncur \
-    data.data_root=$DATA_ROOT \
+    experiment=jomon_finetune \
+    data.pottery_dir=$POTTERY_DIR \
     ckpt_path=$GARF_CKPT \
     search_ckpt=$SEARCH_CKPT \
     search_top_k=5 \

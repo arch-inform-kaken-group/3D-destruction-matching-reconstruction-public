@@ -1,34 +1,42 @@
 #!/bin/bash
-# Visualize search traces for a specific sample
+# Visualize search traces for Jomon pottery experiments
 
-TRACE_PATH="traces/mcts/mcts_traces.json"
-DATA_ROOT="../breaking_bad_vol.hdf5"
-OUTPUT_DIR="viz_output/mcts"
+POTTERY_DIR="../pottery"
+OUTPUT_BASE="viz_output"
 SAMPLE_IDX=0
 
-# Create output directory
-mkdir -p $OUTPUT_DIR
+# --- MCTS Visualization ---
+MCTS_TRACE="traces/mcts/mcts_traces.json"
+if [ -f "$MCTS_TRACE" ]; then
+    MCTS_OUTPUT="$OUTPUT_BASE/mcts"
+    mkdir -p $MCTS_OUTPUT
 
-# Run visualization
-python viz_search_traces.py \
-    --trace_path $TRACE_PATH \
-    --data_root $DATA_ROOT \
-    --output_dir $OUTPUT_DIR \
-    --sample_idx $SAMPLE_IDX \
-    --fps 4
+    python viz_search_traces.py \
+        --trace_path $MCTS_TRACE \
+        --data_root $POTTERY_DIR \
+        --output_dir $MCTS_OUTPUT \
+        --sample_idx $SAMPLE_IDX \
+        --fps 4
 
-echo "Visualization complete. Check $OUTPUT_DIR"
+    echo "MCTS visualization saved to $MCTS_OUTPUT"
+else
+    echo "MCTS trace not found at $MCTS_TRACE. Run eval_mcts.sh first."
+fi
 
-# Also visualize ANNCUR if available
+# --- ANNCUR Visualization ---
 ANNCUR_TRACE="traces/anncur/anncur_traces.json"
 if [ -f "$ANNCUR_TRACE" ]; then
-    ANNCUR_OUTPUT="viz_output/anncur"
+    ANNCUR_OUTPUT="$OUTPUT_BASE/anncur"
     mkdir -p $ANNCUR_OUTPUT
+
     python viz_search_traces.py \
         --trace_path $ANNCUR_TRACE \
-        --data_root $DATA_ROOT \
+        --data_root $POTTERY_DIR \
         --output_dir $ANNCUR_OUTPUT \
         --sample_idx $SAMPLE_IDX \
         --fps 4
-    echo "ANNCUR visualization complete. Check $ANNCUR_OUTPUT"
+
+    echo "ANNCUR visualization saved to $ANNCUR_OUTPUT"
+else
+    echo "ANNCUR trace not found at $ANNCUR_TRACE. Run eval_anncur.sh first."
 fi

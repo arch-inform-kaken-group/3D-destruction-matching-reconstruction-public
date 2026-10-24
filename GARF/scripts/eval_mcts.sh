@@ -1,17 +1,18 @@
 #!/bin/bash
 export HYDRA_FULL_ERROR=1
 
-DATA_ROOT="../breaking_bad_vol.hdf5"
+# Jomon pottery directory
+POTTERY_DIR="../pottery"
 GARF_CKPT="output/GARF.ckpt"
 
 TREE_CKPT="search_checkpoints/mcts/best.ckpt"
 ANNCUR_CKPT="search_checkpoints/anncur/best.ckpt"
-
 TRACE_DIR="traces"
 
+echo "=== Evaluating MCTS Tree Search + ANNCUR on Jomon Pottery ==="
 python eval_mcts.py \
-    experiment=mcts \
-    data.data_root=$DATA_ROOT \
+    experiment=jomon_finetune \
+    data.pottery_dir=$POTTERY_DIR \
     ckpt_path=$GARF_CKPT \
     search_ckpt=$TREE_CKPT \
     anncur_ckpt=$ANNCUR_CKPT \
