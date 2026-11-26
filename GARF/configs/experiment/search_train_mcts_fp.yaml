@@ -1,0 +1,60 @@
+# @package _global_
+defaults:
+  - override /model: denoiser_flow_matching
+  - override /data: jomon
+  - override /loggers: csv
+  - _self_
+
+project_name: GARF-Search
+experiment_name: search_mcts_fp
+tags: ["jomon", "search", "mcts_fp"]
+
+search_type: mcts_fp
+
+num_tokens: 128
+d_model: 128
+n_layers: 2
+n_heads: 4
+dropout: 0.1
+
+query_per_object: 4
+stop_weight: 1.0
+complete_prob: 0.25
+near_complete_prob: 0.25
+
+num_simulations: 64
+c_puct: 1.5
+max_depth: -1                # safety budget; STOP normally terminates
+expansion_width: 4           # children expanded per visit
+num_candidates: -1           # -1 = every adaCUR-retrieved item is an action
+ce_budget: 8                 # B_CE per node
+cur_rounds: 4
+cur_sampler: topk
+cur_init: de
+anchor_queries: 48
+rollout_depth: 0
+flow_init_noise: 0.03
+
+ckpt_path: output/GARF.ckpt
+lora_ckpt: null
+search_ckpt_dir: output/search_checkpoints
+search_lr: 1e-4
+seed: 1116
+
+max_expansions: 4
+bank_max_objects: 48
+corrupt_prob: 0.2
+check_val_every_n_epoch: 1
+early_stop_patience: 0
+
+data:
+  pottery_dir: ???
+  batch_size: 4
+  num_workers: 2
+  held_out: 10
+  mesh_sample_strategy: poisson
+
+model:
+  feature_extractor_ckpt: null
+
+finetuning: false

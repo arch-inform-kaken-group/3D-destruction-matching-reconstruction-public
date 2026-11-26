@@ -1,0 +1,46 @@
+# @package _global_
+defaults:
+  - override /model: denoiser_flow_matching
+  - override /data: jomon
+  - override /loggers: csv
+  - _self_
+
+project_name: GARF-Search
+experiment_name: eval_retrieval_${search_method}
+tags: ["jomon", "search", "retrieval"]
+
+search_type: ce
+num_tokens: 128
+d_model: 128
+n_layers: 2
+n_heads: 4
+dropout: 0.1
+
+search_method: adacur
+search_top_k: -1
+ce_budget: 24
+cur_rounds: 5
+cur_sampler: topk
+cur_init: de
+anchor_queries: 48
+compute_recall: true
+
+ckpt_path: output/GARF.ckpt
+lora_ckpt: null
+search_ckpt_dir: output/search_checkpoints
+search_ckpt: ${search_ckpt_dir}/ce/last.ckpt
+
+mixed_pool: false
+anchor_free: false
+trace_save_dir: traces
+seed: 1116
+
+data:
+  pottery_dir: ???
+  batch_size: 1
+  num_workers: 0
+  held_out: 10
+  mesh_sample_strategy: poisson
+
+model:
+  feature_extractor_ckpt: null

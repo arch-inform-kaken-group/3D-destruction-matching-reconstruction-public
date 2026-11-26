@@ -1,42 +1,31 @@
-#!/bin/bash
-# Visualize search traces for Jomon pottery experiments
+#!/usr/bin/env bash
+# Visualise all search traces. Usage: SAMPLE_IDX=3 FPS=6 bash scripts/viz_traces.sh
+set -euo pipefail
+cd "$(dirname "$0")/.."
+source scripts/search_common.sh
+detect_python
 
-POTTERY_DIR="../pottery"
-OUTPUT_BASE="viz_output"
-SAMPLE_IDX=0
+POTTERY_DIR="${POTTERY_DIR:-../pottery}"
+TRACE_DIR="${TRACE_DIR:-traces}"
+OUTPUT_BASE="${OUTPUT_BASE:-viz_output}"
+SAMPLE_IDX="${SAMPLE_IDX:-0}"
+FPS="${FPS:-4}"
+[[ -f "viz_search_traces.py" ]] || { echo "[ERROR] viz_search_traces.py missing" >&2; exit 1; }
 
-# --- MCTS Visualization ---
-MCTS_TRACE="traces/mcts/mcts_traces.json"
-if [ -f "$MCTS_TRACE" ]; then
-    MCTS_OUTPUT="$OUTPUT_BASE/mcts"
-    mkdir -p $MCTS_OUTPUT
+render() {
+    local trace="$1" label="$2"
+    if [[ ! -f "${trace}" ]]; then echo "[SKIP] ${label}"; return 0; fi
+    local out="${OUTPUT_BASE}/${label}"
+    mkdir -p "${out}"
+    echo "[VIZ ] ${label} -> ${out}"
+    "${PYTHON}" viz_search_traces.py --trace_path "${trace}" --output_dir "${out}" \
+        --sample_idx "${SAMPLE_IDX}" --fps "${FPS}" --pottery_dir "${POTTERY_DIR}"
+}
 
-    python viz_search_traces.py \
-        --trace_path $MCTS_TRACE \
-        --data_root $POTTERY_DIR \
-        --output_dir $MCTS_OUTPUT \
-        --sample_idx $SAMPLE_IDX \
-        --fps 4
-
-    echo "MCTS visualization saved to $MCTS_OUTPUT"
-else
-    echo "MCTS trace not found at $MCTS_TRACE. Run eval_mcts.sh first."
-fi
-
-# --- ANNCUR Visualization ---
-ANNCUR_TRACE="traces/anncur/anncur_traces.json"
-if [ -f "$ANNCUR_TRACE" ]; then
-    ANNCUR_OUTPUT="$OUTPUT_BASE/anncur"
-    mkdir -p $ANNCUR_OUTPUT
-
-    python viz_search_traces.py \
-        --trace_path $ANNCUR_TRACE \
-        --data_root $POTTERY_DIR \
-        --output_dir $ANNCUR_OUTPUT \
-        --sample_idx $SAMPLE_IDX \
-        --fps 4
-
-    echo "ANNCUR visualization saved to $ANNCUR_OUTPUT"
-else
-    echo "ANNCUR trace not found at $ANNCUR_TRACE. Run eval_anncur.sh first."
-fi
+render "${TRACE_DIR}/retrieval_adacur/retrieval_traces.json" "retrieval_adacur"
+render "${TRACE_DIR}/retrieval_anncur/retrieval_traces.json" "retrieval_anncur"
+render "${TRACE_DIR}/retrieval_brute/retrieval_traces.json"  "retrieval_brute"
+render "${TRACE_DIR}/retrieval_de/retrieval_traces.json"     "retrieval_de"
+render "${TRACE_DIR}/mcts_first_pose/mcts_traces.json"       "mcts_first_pose"
+render "${TRACE_DIR}/mcts_fm_plateau/mcts_traces.json"       "mcts_fm_plateau"
+echo "[DONE] ${OUTPUT_BASE}/"

@@ -66,6 +66,7 @@ class JomonDataModule(L.LightningDataModule):
             include_fill=p.include_fill,
             fill_ratio=p.fill_ratio,
             fps_oversample=p.fps_oversample,
+            test_base_seed=p.test_base_seed,
         )
 
     def _save_sample_visuals(self, dataset, out_dir, n_samples=3):

@@ -83,38 +83,7 @@ bash scripts/train_jomon.sh
 bash scripts/infer_jomon.sh      
 ```
 
-## 3. Fragment Search Experiments (ANNCUR & MCTS)
-
-Train and evaluate the fragment search models. This pipeline freezes the GARF PointTransformerV3 backbone and trains the search heads to guide assembly.
-
-```bash
-# Make search scripts executable
-chmod +x scripts/train_search.sh scripts/eval_anncur.sh scripts/eval_mcts.sh scripts/viz_traces.sh
-
-# 1. Train ANNCUR (Cross-Encoder) and MCTS (Tree Search) heads
-bash scripts/train_search.sh
-
-# 2. Evaluate Exp 1: ANNCUR (Search-then-Assemble)
-# Ranks fragments against the reference, selects Top-K, and runs Flow Matching.
-bash scripts/eval_anncur.sh
-
-# 3. Evaluate Exp 2: MCTS (Tree Search + Consensus)
-# Runs stochastic beam search, uses ANNCUR to prune, predicts first poses, 
-# and isolates fragments via consensus voting before Flow Matching.
-bash scripts/eval_mcts.sh
-```
-*Both evaluation scripts save full execution traces (scores, beam paths, poses) to the `traces/` directory.*
-
-## 4. Search Trace Visualization
-
-Visualize the MCTS beam search trees, progressive assembly animations, and final consensus results.
-```bash
-# Generates tree topology diagrams (PNG), assembly progress (GIF), and 3D rotations (MP4)
-bash scripts/viz_traces.sh
-```
-*Outputs are saved to `viz_output/mcts/` and `viz_output/anncur/`.*
-
-## 5. Animation & Collage Rendering (Optional)
+## 3. Animation & Collage Rendering (Optional)
 
 Generate the final destructed meshes and render the 3x3 collage videos.
 ```bash
@@ -123,4 +92,85 @@ python src/destruct.py -i pottery -o fragmented_v1 -n 8 --num-samples 50000 --se
 
 # 2. Render MP4s and build the collage GIF
 python src/render_local.py --jomon_data ./GARF/fragmented_v1 --results ./GARF/logs/GARF-Jomon/jomon_infer/version_0/json_results --out ./animations --device cuda
+```
+
+## 4. Fragment Search Experiments (adaCUR & MCTS)
+
+Three **separately trained** search heads guide assembly. The GARF
+PointTransformerV3 backbone and flow-matching denoiser stay frozen; only the
+search heads train.
+
+| `search_type` | Head | Training objective | Inference |
+| :-- | :-- | :-- | :-- |
+| `ce` | `FragmentCrossEncoder` + `DualEncoder` | adjacency BCE + DE distillation | **annCUR / adaCUR** retrieval under a budget of exact cross-encoder calls |
+| `mcts_fp` | `TreeSearchScorer` | pose MSE + match BCE + critic BCE + **STOP** BCE | MCTS, first pose, no refinement |
+| `mcts_fmp` | `TreeSearchScorer` | all of the above **+ critic BCE at FM-refined poses** | MCTS, pose refined by iterating GARF flow matching, plateau-stopped |
+
+MCTS uses PUCT selection with visit counts, adaCUR-retrieved candidate batches,
+and a **learned STOP action** — termination is decided by the completeness head,
+not a depth cap.
+
+> **Checkpoints from the previous `anncur` / `mcts` / `mcts_plateau` layout are
+> architecturally incompatible** (the scorer gained `stop_feat` + `stop_head`).
+> Remove them and retrain.
+
+```bash
+chmod +x scripts/*.sh
+
+bash scripts/train_search.sh
+
+# 1. Train all three heads -> output/search_checkpoints/{ce,mcts_fp,mcts_fmp}/
+MAX_EPOCHS=100 EARLY_STOP=15 bash scripts/train_search.sh
+#    one arm only:
+SEARCH_TYPES=mcts_fmp MAX_EPOCHS=100 bash scripts/train_search.sh
+
+# 2. Exp 1 — retrieval (adaCUR). METHOD=adacur|anncur|brute|de
+bash scripts/eval_retrieval.sh
+METHOD=anncur CE_BUDGET=8 bash scripts/eval_retrieval.sh
+
+# 3. Exp 2 — MCTS + first pose (learned STOP)
+bash scripts/eval_mcts_first_pose.sh
+
+# 4. Exp 3 — MCTS + flow-matching plateau
+SIMS=16 FM_ITERS=2 bash scripts/eval_mcts_fm_plateau.sh   # cheap smoke
+bash scripts/eval_mcts_fm_plateau.sh
+
+# 5. Full six-arm ablation + comparison table (identical fractures and seed)
+bash scripts/test_search.sh
+MIXED_POOL=true bash scripts/test_search.sh   # distractor pools: where adaCUR pays off
+```
+
+Every arm writes execution traces to `traces/<arm>/` and GARF-identical metrics
+(Part Accuracy, shape Chamfer distance, RMSE(R), RMSE(T)). Retrieval arms also
+report **Recall@B_CE** against brute-force cross-encoder ranking and the exact
+CE-call count; MCTS arms report `n_placed`, `stopped_early`, `stop_prob` and
+FM-call count. Fragments the search never placed keep an identity pose and fail
+the per-part Chamfer threshold — no filtering is applied.
+
+`scripts/test_search.sh` writes `logs/search_test/{per_object.csv,summary.csv,
+comparison.md,runtime.csv}`
+
+## 5. Search Trace Visualization
+
+```bash
+# MCTS trees (visit counts N and Q), adaCUR round plots, FM plateau curves,
+# assembly GIF + orbit MP4, and a per-fragment text summary.
+bash scripts/viz_traces.sh
+SAMPLE_IDX=3 FPS=6 bash scripts/viz_traces.sh
+```
+
+Fragments are regenerated with `JomonDataset` from the dataset arguments stored
+in each trace's `run_config`, so the rendered geometry is exactly what was
+scored (test seeds are deterministic).
+
+Outputs land in `viz_output/<arm>/` for `retrieval_adacur`, `retrieval_anncur`,
+`retrieval_brute`, `retrieval_de`, `mcts_first_pose`, `mcts_fm_plateau`:
+
+```
+tree_sample_N.png       MCTS tree; STOP nodes labelled, chosen path highlighted
+cur_sample_N.png        adaCUR rounds: score distribution + new anchors
+plateau_sample_N.png    critic score vs flow-matching iteration
+assembly_sample_N.gif   fragment-by-fragment placement + flow-matched assembly
+assembly_sample_N.mp4   placement sequence + 360° orbit
+summary_sample_N.txt    scores, poses, per-part Chamfer distances, metrics
 ```

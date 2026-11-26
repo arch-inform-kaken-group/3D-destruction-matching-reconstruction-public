@@ -1,0 +1,52 @@
+# @package _global_
+defaults:
+  - override /model: denoiser_flow_matching
+  - override /data: jomon
+  - override /loggers: csv
+  - _self_
+
+project_name: GARF-Search
+experiment_name: eval_mcts_first_pose
+tags: ["jomon", "search", "mcts", "first_pose"]
+
+search_type: mcts_fp
+search_mode: first_pose
+num_tokens: 128
+d_model: 128
+n_layers: 2
+n_heads: 4
+dropout: 0.1
+
+num_simulations: 64
+c_puct: 1.5
+max_depth: -1
+expansion_width: 4
+num_candidates: -1
+ce_budget: 8
+cur_rounds: 4
+cur_sampler: topk
+cur_init: de
+anchor_queries: 48
+rollout_depth: 0
+flow_init_noise: 0.03
+
+ckpt_path: output/GARF.ckpt
+lora_ckpt: output/poisson/last.ckpt
+search_ckpt_dir: output/search_checkpoints
+search_ckpt: ${search_ckpt_dir}/mcts_fp/last.ckpt
+ce_ckpt: ${search_ckpt_dir}/ce/last.ckpt    # REQUIRED: adaCUR approximates this CE
+
+mixed_pool: true
+anchor_free: false
+trace_save_dir: traces
+seed: 1116
+
+data:
+  pottery_dir: ???
+  batch_size: 1
+  num_workers: 0
+  held_out: 10
+  mesh_sample_strategy: poisson
+
+model:
+  feature_extractor_ckpt: null

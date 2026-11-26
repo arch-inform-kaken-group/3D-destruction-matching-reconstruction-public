@@ -1,587 +1,458 @@
 """
-Visualization script for search experiment traces.
-Produces:
-  1. Tree diagram (PNG) showing beam search topology
-  2. Assembly GIF showing progressive fragment selection
-  3. MP4 video with rotating 3D view of the assembly process
+Visualise search traces on the real evaluated geometry (regenerated with
+JomonDataset from the trace's run_config; test seeds are deterministic).
 
-Usage:
-    python viz_search_traces.py \
-        --trace_path traces/mcts/mcts_traces.json \
-        --data_root ../breaking_bad_vol.hdf5 \
-        --output_dir viz_output/ \
-        --sample_idx 0
+Per sample:
+  tree_sample_N.png     MCTS tree with visit counts N and Q values
+  cur_sample_N.png      adaCUR rounds: score distribution + new anchors
+  plateau_sample_N.png  critic score vs FM iteration per expansion
+  assembly_sample_N.gif placement sequence + flow-matched assembly
+  assembly_sample_N.mp4 placement + orbit of the final assembly
+  summary_sample_N.txt  scores, poses, per-part Chamfer, metrics
 """
-
 import argparse
 import json
 import os
-import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.patches as mpatches
-from matplotlib.lines import Line2D
-from pathlib import Path
 from collections import defaultdict
 
-try:
-    import imageio.v2 as imageio
-except ImportError:
-    import imageio
+import numpy as np
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+from scipy.spatial.transform import Rotation
+import imageio.v2 as imageio
 
-try:
-    import trimesh
-    from trimesh.creation import axis
-    HAS_TRIMESH = True
-except ImportError:
-    HAS_TRIMESH = False
+from assembly.data.jomon.jomon_dataset import JomonDataset
 
 
-def load_traces(trace_path: str):
-    with open(trace_path, "r") as f:
+def load(path):
+    with open(path) as f:
         return json.load(f)
 
 
-def group_traces_by_sample(traces):
-    """Group trace entries by sample_idx."""
-    grouped = defaultdict(list)
-    for entry in traces:
-        grouped[entry["sample_idx"]].append(entry)
-    return grouped
+def split_cfg(traces):
+    cfg = next((t for t in traces if t["type"] == "run_config"), None)
+    if cfg is None:
+        raise RuntimeError("trace has no run_config; re-run evaluation")
+    return cfg, [t for t in traces if t["type"] != "run_config"]
 
 
-def build_tree_structure(sample_traces):
-    """Build a tree from MCTS trace entries for visualization."""
-    mcts_steps = [t for t in sample_traces if t["type"] == "mcts_step"]
-    consensus = [t for t in sample_traces if t["type"] == "mcts_consensus"]
-    fm_result = [t for t in sample_traces if t["type"] == "flow_matching_result"]
-
-    # Organize by step and beam_id
-    tree = defaultdict(lambda: defaultdict(list))
-    for entry in mcts_steps:
-        step = entry["step"]
-        beam_id = entry["beam_id"]
-        tree[step][beam_id].append(entry)
-
-    return {
-        "tree": tree,
-        "consensus": consensus[0] if consensus else None,
-        "fm_result": fm_result[0] if fm_result else None,
-    }
+def group(entries):
+    g = defaultdict(list)
+    for e in entries:
+        g[e["sample_idx"]].append(e)
+    return g
 
 
-def draw_tree_diagram(tree_data, output_path, title="MCTS Beam Search Tree"):
-    """Draw the beam search tree as a matplotlib figure."""
-    fig, ax = plt.subplots(1, 1, figsize=(16, 12))
+def real_fragments(ds_kwargs, ds_idx):
+    ds = JomonDataset(split="test", **ds_kwargs)
+    item = ds[ds_idx]
+    ppp, pc = item["points_per_part"], item["pointclouds"]
+    ends = np.cumsum(ppp)
+    frags, scales = {}, {}
+    for p in range(len(ppp)):
+        n = int(ppp[p])
+        if n:
+            s = int(ends[p]) - n
+            frags[p] = np.asarray(pc[s:s + n], dtype=np.float64)
+            # Ensure scale is a float scalar
+            scales[p] = float(np.asarray(item["scale"][p]).reshape(-1)[0])
+    return frags, scales, str(item["name"])
+
+
+def pose_mat(pose):
+    p = np.asarray(pose, dtype=np.float64)
+    qw, qx, qy, qz = p[3:]
+    return Rotation.from_quat([qx, qy, qz, qw]).as_matrix(), p[:3]
+
+
+def draw_tree(entries, out, title):
+    fin = next((e for e in entries if e["type"] == "mcts_final"), None)
+    fig, ax = plt.subplots(figsize=(16, 12))
     ax.set_title(title, fontsize=14, fontweight="bold")
     ax.axis("off")
-
-    tree = tree_data["tree"]
-    consensus = tree_data["consensus"]
-
-    if not tree:
-        ax.text(0.5, 0.5, "No tree data found", ha="center", va="center")
-        plt.savefig(output_path, dpi=150, bbox_inches="tight")
-        plt.close()
+    
+    if fin is None or not fin["nodes"]:
+        ax.text(0.5, 0.5, "No MCTS tree data found", ha="center", va="center", fontsize=12)
+        plt.savefig(out, dpi=150, bbox_inches="tight")
+        plt.close(fig)
         return
 
-    # Layout: each step is a column, each beam path is a row
-    max_steps = max(tree.keys()) + 1
-    max_beams = max(len(tree[s]) for s in tree.keys()) if tree else 1
+    chosen_set = set(tuple(fin["chosen_path"][:i]) for i in range(1, len(fin["chosen_path"]) + 1))
+    
+    # Group nodes by path length for layout
+    nodes_by_depth = defaultdict(list)
+    for n in fin["nodes"]:
+        nodes_by_depth[len(n["path"])].append(n)
+        
+    if not nodes_by_depth:
+        plt.close(fig)
+        return
 
-    # Position nodes
-    node_positions = {}
-    node_colors = {}
+    max_depth = max(nodes_by_depth.keys())
+    positions = {}
+    
+    # Calculate positions
+    for d in sorted(nodes_by_depth.keys()):
+        layer_nodes = nodes_by_depth[d]
+        # Sort by path to ensure consistent ordering
+        layer_nodes.sort(key=lambda x: tuple(x["path"]))
+        
+        for r, n in enumerate(layer_nodes):
+            # X increases with depth, Y spreads out within layer
+            x = 0.1 + (d / max(max_depth, 1)) * 0.8
+            # Add slight jitter if multiple nodes have same path (e.g. STOP vs regular)
+            y = 0.9 - (r + 0.5) / len(layer_nodes) * 0.8
+            positions[tuple(n["path"])] = (x, y)
 
-    # Root node
-    root_x, root_y = 0.5, 0.9
-    node_positions[("root",)] = (root_x, root_y)
-    node_colors[("root",)] = "#4CAF50"
+    # Draw edges first so they are behind nodes
+    for path, (x, y) in positions.items():
+        if len(path) > 1:
+            parent_path = path[:-1]
+            if parent_path in positions:
+                px, py = positions[parent_path]
+                ax.annotate("", xy=(x, y), xytext=(px, py),
+                            arrowprops=dict(arrowstyle="->", color="#CCCCCC", lw=1.0))
 
-    consensus_frags = set()
-    if consensus:
-        consensus_frags = set(consensus.get("consensus_fragments", []))
-
-    for step in sorted(tree.keys()):
-        beams = tree[step]
-        num_beams = len(beams)
-        for beam_id in sorted(beams.keys()):
-            entries = beams[beam_id]
-            x = 0.15 + (step / max(max_steps - 1, 1)) * 0.7
-            y = 0.8 - (beam_id / max(num_beams, 1)) * 0.6
-
-            # Get the fragments selected in this beam path
-            if entries:
-                frags = entries[-1]["selected_fragments"]
-                score = entries[-1]["cumulative_score"]
-                label = f"Step {step}\nBeam {beam_id}\nFrags: {frags}\nScore: {score:.3f}"
-            else:
-                label = f"Step {step}\nBeam {beam_id}"
-
-            node_key = (step, beam_id)
-            node_positions[node_key] = (x, y)
-
-            # Color based on whether fragments are in consensus
-            if entries:
-                frags_set = set(entries[-1]["selected_fragments"])
-                overlap = len(frags_set & consensus_frags)
-                if overlap == len(frags_set) and len(frags_set) > 0:
-                    node_colors[node_key] = "#4CAF50"  # Green: all in consensus
-                elif overlap > 0:
-                    node_colors[node_key] = "#FFC107"  # Yellow: partial
-                else:
-                    node_colors[node_key] = "#F44336"  # Red: no overlap
-            else:
-                node_colors[node_key] = "#9E9E9E"
-
-    # Draw edges
-    for step in sorted(tree.keys()):
-        if step == 0:
-            # Connect root to first step beams
-            for beam_id in tree[step]:
-                if (0, beam_id) in node_positions:
-                    x1, y1 = node_positions[("root",)]
-                    x2, y2 = node_positions[(0, beam_id)]
-                    ax.annotate(
-                        "", xy=(x2, y2), xytext=(x1, y1),
-                        arrowprops=dict(arrowstyle="->", color="#666", lw=1.5)
-                    )
-        else:
-            # Connect previous step to current step
-            prev_beams = tree.get(step - 1, {})
-            curr_beams = tree[step]
-            for prev_bid in prev_beams:
-                for curr_bid in curr_beams:
-                    if (step - 1, prev_bid) in node_positions and (step, curr_bid) in node_positions:
-                        x1, y1 = node_positions[(step - 1, prev_bid)]
-                        x2, y2 = node_positions[(step, curr_bid)]
-                        ax.annotate(
-                            "", xy=(x2, y2), xytext=(x1, y1),
-                            arrowprops=dict(arrowstyle="->", color="#999", lw=1.0, alpha=0.5)
-                        )
-
-    # Draw nodes
-    for key, (x, y) in node_positions.items():
-        color = node_colors.get(key, "#9E9E9E")
-        circle = plt.Circle((x, y), 0.03, color=color, alpha=0.8, zorder=5)
-        ax.add_patch(circle)
-        if key == ("root",):
-            ax.text(x, y - 0.05, "ROOT", ha="center", va="top", fontsize=8, fontweight="bold")
-        else:
-            step, beam_id = key
-            entries = tree.get(step, {}).get(beam_id, [])
-            if entries:
-                frags = entries[-1]["selected_fragments"]
-                ax.text(x, y - 0.05, f"{frags}", ha="center", va="top", fontsize=6)
-
-    # Legend
-    legend_elements = [
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="#4CAF50", markersize=10, label="Consensus Match"),
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="#FFC107", markersize=10, label="Partial Overlap"),
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="#F44336", markersize=10, label="No Overlap"),
-    ]
-    ax.legend(handles=legend_elements, loc="lower right", fontsize=10)
-
-    plt.savefig(output_path, dpi=150, bbox_inches="tight")
-    plt.close()
-    print(f"Tree diagram saved to {output_path}")
-
-
-def render_assembly_frame(
-    fragment_points: dict,
-    selected_frags: list,
-    poses: dict,
-    ref_idx: int,
-    consensus_frags: set,
-    title: str = "",
-    figsize=(10, 10),
-):
-    """Render a single frame of the assembly using trimesh."""
-    if not HAS_TRIMESH:
-        # Fallback: matplotlib 3D scatter
-        return _render_assembly_matplotlib(
-            fragment_points, selected_frags, poses, ref_idx, consensus_frags, title, figsize
-        )
-
-    scene = trimesh.Scene()
-
-    for frag_idx in selected_frags:
-        if frag_idx not in fragment_points:
-            continue
-
-        pts = np.array(fragment_points[frag_idx])
-        pose = poses.get(frag_idx, np.zeros(7))
-
-        # Apply pose: R @ pts + t
-        trans = pose[:3]
-        quat = pose[3:]  # w, x, y, z
-
-        # Convert quaternion to rotation matrix
-        from scipy.spatial.transform import Rotation as R
-        rot_mat = R.from_quat([quat[1], quat[2], quat[3], quat[0]]).as_matrix()  # scipy uses x,y,z,w
-
-        transformed_pts = (rot_mat @ pts.T).T + trans
-
+    # Draw nodes and labels
+    for path, (x, y) in positions.items():
+        # Find the node object again to get stats
+        node_obj = next(n for n in fin["nodes"] if tuple(n["path"]) == path)
+        
+        is_chosen = path in chosen_set
+        is_stop = node_obj.get("is_stop", False)
+        
         # Color coding
-        if frag_idx == ref_idx:
-            color = [0, 100, 255, 200]  # Blue: reference
-        elif frag_idx in consensus_frags:
-            color = [0, 255, 100, 200]  # Green: consensus
+        if is_stop:
+            color = "#FF5722"  # Orange/Red for STOP
+        elif is_chosen:
+            color = "#4CAF50"  # Green for chosen path
         else:
-            color = [255, 100, 0, 200]  # Orange: selected but not consensus
+            color = "#90A4AE"  # Grey for others
+            
+        ax.add_patch(plt.Circle((x, y), 0.02, color=color, zorder=5, alpha=0.9))
+        
+        # Label: Fragment ID or STOP
+        label_id = "STOP" if is_stop else str(path[-1])
+        stats = f"N={node_obj['N']}\nQ={node_obj['Q']:.2f}"
+        
+        ax.text(x, y - 0.03, f"{label_id}\n{stats}",
+                ha="center", va="top", fontsize=7, fontweight="bold" if is_chosen else "normal")
 
-        pc = trimesh.PointCloud(vertices=transformed_pts, colors=color)
-        scene.add_geometry(pc)
-
-    # Add coordinate axes
-    scene.add_geometry(axis(axis_length=0.5))
-
-    # Render
-    try:
-        image = scene.save_image(resolution=(800, 800))
-        return np.frombuffer(image, dtype=np.uint8).reshape(800, 800, -1)
-    except Exception:
-        return _render_assembly_matplotlib(
-            fragment_points, selected_frags, poses, ref_idx, consensus_frags, title, figsize
-        )
-
-
-def _render_assembly_matplotlib(
-    fragment_points, selected_frags, poses, ref_idx, consensus_frags, title, figsize
-):
-    """Fallback 3D rendering using matplotlib."""
-    from scipy.spatial.transform import Rotation as R
-
-    fig = plt.figure(figsize=figsize)
-    ax = fig.add_subplot(111, projection="3d")
-    ax.set_title(title, fontsize=10)
-
-    for frag_idx in selected_frags:
-        if frag_idx not in fragment_points:
-            continue
-
-        pts = np.array(fragment_points[frag_idx])
-        pose = poses.get(frag_idx, np.zeros(7))
-
-        trans = pose[:3]
-        quat = pose[3:]
-        rot_mat = R.from_quat([quat[1], quat[2], quat[3], quat[0]]).as_matrix()
-        transformed_pts = (rot_mat @ pts.T).T + trans
-
-        if frag_idx == ref_idx:
-            color = "blue"
-            label = f"Ref (frag {frag_idx})"
-        elif frag_idx in consensus_frags:
-            color = "green"
-            label = f"Consensus (frag {frag_idx})"
-        else:
-            color = "orange"
-            label = f"Selected (frag {frag_idx})"
-
-        # Subsample for rendering speed
-        step = max(1, len(transformed_pts) // 500)
-        ax.scatter(
-            transformed_pts[::step, 0],
-            transformed_pts[::step, 1],
-            transformed_pts[::step, 2],
-            c=color, s=1, alpha=0.6, label=label if frag_idx == selected_frags[0] else ""
-        )
-
-    ax.set_xlabel("X")
-    ax.set_ylabel("Y")
-    ax.set_zlabel("Z")
-    ax.legend(fontsize=8, loc="upper right")
-
-    fig.canvas.draw()
-    image = np.frombuffer(fig.canvas.tostring_rgb(), dtype=np.uint8)
-    image = image.reshape(fig.canvas.get_width_height()[::-1] + (3,))
+    plt.savefig(out, dpi=150, bbox_inches="tight")
     plt.close(fig)
-    return image
+    print(f"[VIZ] tree -> {out}")
 
 
-def create_assembly_gif(
-    tree_data,
-    fragment_points: dict,
-    ref_idx: int,
-    output_path: str,
-    fps: int = 4,
-):
-    """Create a GIF showing progressive assembly."""
-    consensus = tree_data["consensus"]
-    consensus_frags = set(consensus.get("consensus_fragments", [])) if consensus else set()
-    fm_result = tree_data["fm_result"]
+def draw_cur(entries, out, title):
+    rounds = [e for e in entries if e["type"] == "cur_round"]
+    if not rounds:
+        return
+    
+    n_rounds = len(rounds)
+    fig, axes = plt.subplots(1, n_rounds, figsize=(5 * n_rounds, 4.5), squeeze=False)
+    
+    for idx, (ax, e) in enumerate(zip(axes[0], rounds)):
+        scores = e["scores"]
+        if not scores:
+            continue
+            
+        # Separate anchor scores (exact) from rest (approx)
+        anchor_ids = set(str(g) for g in e.get("anchor_ids", []))
+        new_anchor_ids = set(str(g) for g in e.get("new_anchor_ids", []))
+        
+        all_vals = sorted(scores.values(), reverse=True)
+        x_all = range(len(all_vals))
+        
+        # Plot all items
+        ax.plot(x_all, all_vals, ".", ms=3, alpha=0.5, color="gray", label="all items")
+        
+        # Highlight anchors
+        anchor_scores = [scores[g] for g in anchor_ids if g in scores]
+        if anchor_scores:
+            # Sort them to match the rank order roughly or just plot against their value
+            # For clarity, let's just scatter them at their actual rank if we can find it, 
+            # or just show distribution. Here we show them as red dots.
+            ax.scatter(range(len(anchor_scores)), sorted(anchor_scores, reverse=True), 
+                       c="tab:red", s=30, zorder=5, label="anchors (exact)")
+            
+        ax.set_title(f"Round {e['round']}\nCE Calls: {e['ce_calls']}")
+        ax.set_xlabel("Item Rank (by approx score)")
+        ax.set_ylabel("Score")
+        ax.legend(fontsize=8)
+        ax.grid(True, linestyle="--", alpha=0.3)
 
-    # Get poses from flow matching result or consensus
-    if fm_result:
-        initial_poses = {int(k): np.array(v) for k, v in fm_result["initial_poses"].items()}
-    else:
-        initial_poses = {}
+    fig.suptitle(title, fontsize=14, fontweight="bold")
+    plt.tight_layout(rect=[0, 0, 1, 0.96])
+    plt.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[VIZ] cur  -> {out}")
 
-    tree = tree_data["tree"]
+
+def draw_plateau(entries, out, title):
+    ex = [e for e in entries if e["type"] == "mcts_expand" and e.get("critic_history")]
+    if not ex:
+        return
+        
+    fig, ax = plt.subplots(figsize=(10, 6))
+    
+    # Plot up to 20 expansions to avoid clutter
+    for i, e in enumerate(ex[:20]):
+        hist = e["critic_history"]
+        if len(hist) > 1:
+            ax.plot(range(len(hist)), hist, "-", lw=1.5, alpha=0.7, 
+                    label=f"Sim {e['sim']}: Frag {e['action']}")
+            
+    ax.set_xlabel("Flow-Matching Iteration")
+    ax.set_ylabel("Critic Score (Validity)")
+    ax.set_title(title)
+    ax.legend(fontsize=8, loc="lower right")
+    ax.grid(True, linestyle="--", alpha=0.3)
+    
+    plt.tight_layout()
+    plt.savefig(out, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"[VIZ] plateau -> {out}")
+
+
+def frame(frags, scales, placed, poses, ref, chosen, title, azim=35, elev=22, fixed_limits=None):
+    fig = plt.figure(figsize=(8, 8))
+    ax = fig.add_subplot(111, projection="3d")
+    ax.set_title(title, fontsize=12)
+    
+    cloud = []
+    for i in placed:
+        if i not in frags:
+            continue
+        pose = poses.get(i, np.array([0, 0, 0, 1, 0, 0, 0], dtype=np.float64))
+        R, t = pose_mat(pose)
+        
+        # Apply scale BEFORE rotation (GARF convention)
+        local_pts = frags[i] * scales[i]
+        world_pts = (R @ local_pts.T).T + t
+        
+        cloud.append(world_pts)
+        
+        # Color logic
+        if i == ref:
+            c = "tab:blue"
+        elif i in chosen:
+            c = "tab:green"
+        else:
+            c = "tab:orange"
+            
+        # Subsample for performance
+        stride = max(1, len(world_pts) // 1000)
+        ax.scatter(world_pts[::stride, 0], world_pts[::stride, 1], world_pts[::stride, 2], 
+                   c=c, s=1.5, alpha=0.8, depthshade=False)
+
+    if cloud:
+        all_pts = np.concatenate(cloud, 0)
+        center = all_pts.mean(0)
+        radius = float(np.abs(all_pts - center).max()) * 1.1
+        
+        # Use fixed limits if provided (for stable animation)
+        if fixed_limits:
+            xmin, xmax, ymin, ymax, zmin, zmax = fixed_limits
+        else:
+            xmin, xmax = center[0] - radius, center[0] + radius
+            ymin, ymax = center[1] - radius, center[1] + radius
+            zmin, zmax = center[2] - radius, center[2] + radius
+            
+        ax.set_xlim(xmin, xmax)
+        ax.set_ylim(ymin, ymax)
+        ax.set_zlim(zmin, zmax)
+        
+        # Return limits for next frame if not provided
+        if fixed_limits is None:
+            fixed_limits = (xmin, xmax, ymin, ymax, zmin, zmax)
+
+    ax.view_init(elev=elev, azim=azim)
+    ax.set_axis_off()
+    
+    fig.canvas.draw()
+    img = np.asarray(fig.canvas.buffer_rgba())[..., :3].copy()
+    plt.close(fig)
+    
+    return img, fixed_limits
+
+
+def media(entries, frags, scales, ref, gif, mp4, fps, orbit):
+    fm = next((e for e in entries if e["type"] == "flow_matching_result"), None)
+    fin = next((e for e in entries if e["type"] == "mcts_final"), None)
+    ret = next((e for e in entries if e["type"] == "retrieval_result"), None)
+    
+    chosen = set(fin["chosen_path"]) if fin else set()
+    
+    # Determine global bounds for stable camera
+    # We'll compute bounds from the final assembled state
+    final_poses = {}
+    final_placed = []
+    if fm:
+        final_placed = [int(k) for k in fm["final_poses"]]
+        final_poses = {int(k): np.asarray(v) for k, v in fm["final_poses"].items()}
+    elif fin:
+        final_placed = fin["chosen_path"]
+        final_poses = {int(k): np.asarray(v) for k, v in fin["poses"].items()}
+        
+    # Pre-calculate bounds
+    _, limits = frame(frags, scales, final_placed, final_poses, ref, chosen, "", fixed_limits=None)
+    
     frames = []
-
-    # Frame 0: Just the reference piece
-    frame = render_assembly_frame(
-        fragment_points, [ref_idx], {ref_idx: np.zeros(7)},
-        ref_idx, consensus_frags,
-        title=f"Step 0: Reference Fragment {ref_idx}"
-    )
-    frames.append(frame)
-
-    # Frame for each step
-    for step in sorted(tree.keys()):
-        beams = tree[step]
-        if not beams:
-            continue
-
-        # Take the best beam at this step
-        best_beam_id = list(beams.keys())[0]
-        entries = beams[best_beam_id]
-        if not entries:
-            continue
-
-        selected = entries[-1]["selected_fragments"]
-        step_poses = {}
-        for entry in entries:
-            for k, v in entry["candidate_poses"].items():
-                step_poses[int(k)] = np.array(v)
-        step_poses[ref_idx] = np.zeros(7)
-
-        frame = render_assembly_frame(
-            fragment_points, selected, step_poses,
-            ref_idx, consensus_frags,
-            title=f"Step {step}: Selected {len(selected)} fragments"
-        )
-        frames.append(frame)
-
-    # Final frame: consensus result
-    if consensus_frags:
-        frame = render_assembly_frame(
-            fragment_points, list(consensus_frags), initial_poses,
-            ref_idx, consensus_frags,
-            title=f"Consensus: {len(consensus_frags)} fragments"
-        )
-        frames.append(frame)
-
-    if frames:
-        imageio.mimsave(output_path, frames, fps=fps)
-        print(f"GIF saved to {output_path} ({len(frames)} frames)")
-
-
-def create_assembly_mp4(
-    tree_data,
-    fragment_points: dict,
-    ref_idx: int,
-    output_path: str,
-    fps: int = 10,
-    num_rotation_frames: int = 36,
-):
-    """Create an MP4 with rotating 3D view of the final assembly."""
-    consensus = tree_data["consensus"]
-    consensus_frags = set(consensus.get("consensus_fragments", [])) if consensus else set()
-    fm_result = tree_data["fm_result"]
-
-    if fm_result:
-        final_poses = {int(k): np.array(v) for k, v in fm_result["final_poses"].items()}
-    else:
-        final_poses = {}
-
-    frames = []
-
-    # Assembly progression frames
-    tree = tree_data["tree"]
-    for step in sorted(tree.keys()):
-        beams = tree[step]
-        if not beams:
-            continue
-        best_beam_id = list(beams.keys())[0]
-        entries = beams[best_beam_id]
-        if not entries:
-            continue
-
-        selected = entries[-1]["selected_fragments"]
-        step_poses = {int(k): np.array(v) for k, v in entries[-1]["candidate_poses"].items()}
-        step_poses[ref_idx] = np.zeros(7)
-
-        frame = render_assembly_frame(
-            fragment_points, selected, step_poses,
-            ref_idx, consensus_frags,
-            title=f"Assembly Step {step}"
-        )
-        frames.append(frame)
-
-    # Rotation frames for final assembly
-    if consensus_frags:
-        for rot_i in range(num_rotation_frames):
-            angle = 2 * np.pi * rot_i / num_rotation_frames
-            # Simple rotation by modifying the view (approximation)
-            frame = render_assembly_frame(
-                fragment_points, list(consensus_frags), final_poses,
-                ref_idx, consensus_frags,
-                title=f"Final Assembly (rot {rot_i}/{num_rotation_frames})"
-            )
-            frames.append(frame)
-
-    if frames:
-        writer = imageio.get_writer(output_path, fps=fps)
-        for frame in frames:
-            writer.append_data(frame)
-        writer.close()
-        print(f"MP4 saved to {output_path} ({len(frames)} frames)")
+    
+    # Start with reference
+    img, _ = frame(frags, scales, [ref], {}, ref, chosen, f"Reference Frag {ref}", fixed_limits=limits)
+    frames.append(img)
+    
+    if fin:
+        poses = {int(k): np.asarray(v) for k, v in fin["poses"].items()}
+        path = fin["chosen_path"]
+        for i in range(2, len(path) + 1):
+            subset = path[:i]
+            img, _ = frame(frags, scales, subset, poses, ref, chosen, 
+                           f"MCTS Step {i-1}: {len(subset)} frags", fixed_limits=limits)
+            frames.append(img)
+            
+    if ret and not fin:
+        selected = ret["selected"]
+        img, _ = frame(frags, scales, [ref] + selected, {}, ref, set(selected), 
+                       "Retrieved Top-K", fixed_limits=limits)
+        frames.append(img)
+        
+    if fm:
+        placed = [int(k) for k in fm["final_poses"]]
+        poses = {int(k): np.asarray(v) for k, v in fm["final_poses"].items()}
+        
+        # Flow matched result
+        img, _ = frame(frags, scales, placed, poses, ref, chosen, 
+                       "Flow-Matched Assembly", fixed_limits=limits)
+        frames.append(img)
+        
+        # Save GIF
+        imageio.mimsave(gif, frames, fps=fps)
+        print(f"[VIZ] gif  -> {gif} ({len(frames)} frames)")
+        
+        # Save MP4 with orbit
+        w = imageio.get_writer(mp4, fps=fps, macro_block_size=1)
+        for f_img in frames[:-1]:
+            w.append_data(f_img)
+            
+        # Orbit sequence
+        n_orbit = orbit
+        for i in range(n_orbit):
+            azim = 360 * i / n_orbit
+            img, _ = frame(frags, scales, placed, poses, ref, chosen, 
+                           f"Orbit {azim:.0f}°", azim=azim, elev=20, fixed_limits=limits)
+            w.append_data(img)
+            
+        w.close()
+        print(f"[VIZ] mp4  -> {mp4}")
 
 
-def load_fragment_points_from_data(data_root: str, sample_idx: int):
-    """
-    Load fragment point clouds from the dataset.
-    This is a placeholder that should be adapted to your specific data format.
-    """
-    # For Breaking Bad HDF5 format:
-    import h5py
-    try:
-        with h5py.File(data_root, "r") as f:
-            # Adjust keys based on your dataset structure
-            keys = list(f.keys())
-            if sample_idx < len(keys):
-                sample = f[keys[sample_idx]]
-                if "pointclouds" in sample:
-                    return {i: sample["pointclouds"][i] for i in range(len(sample["pointclouds"]))}
-    except Exception as e:
-        print(f"Warning: Could not load point clouds from {data_root}: {e}")
+def summary(entries, name, out):
+    with open(out, "w") as f:
+        f.write(f"Object: {name}\n")
+        f.write("=" * 60 + "\n\n")
+        
+        for e in entries:
+            t = e["type"]
+            if t == "cur_round":
+                f.write(f"CUR Round {e['round']}:\n")
+                f.write(f"  New Anchors: {e['new_anchor_ids']}\n")
+                f.write(f"  Total Anchors: {len(e['anchor_ids'])}\n")
+                f.write(f"  CE Calls: {e['ce_calls']}\n\n")
+                
+            elif t == "retrieval_result":
+                f.write(f"Retrieval Method: {e['method']}\n")
+                f.write(f"  Selected Fragments: {e['selected']}\n")
+                f.write(f"  Budget: {e['budget']}, CE Calls: {e['ce_calls']}\n")
+                if 'recall_at_budget' in e:
+                    f.write(f"  Recall@Budget: {e['recall_at_budget']:.3f}\n")
+                f.write("\n")
+                
+            elif t == "mcts_expand":
+                action_str = "STOP" if e.get('is_stop') else f"Frag {e['action']}"
+                f.write(f"Expand Sim {e['sim']}: Added {action_str}\n")
+                f.write(f"  Path: {e['path']}\n")
+                f.write(f"  Prior: {e['prior']:.3f}, Critic: {e['critic']:.3f}\n")
+                if e.get('fm_iters', 0) > 0:
+                    f.write(f"  FM Refinement: {e['fm_iters']} iters\n")
+                f.write("\n")
+                
+            elif t == "mcts_final":
+                f.write(f"MCTS Final Decision:\n")
+                f.write(f"  Chosen Path: {e['chosen_path']}\n")
+                f.write(f"  Stopped Early: {e.get('stopped_early', False)}\n")
+                f.write(f"  Stop Prob: {e.get('stop_prob', 0):.3f}\n")
+                f.write(f"  Total Sims: {e['sims']}, CE Calls: {e['ce_calls']}\n\n")
+                
+            elif t == "flow_matching_result":
+                f.write(f"Flow Matching Results:\n")
+                f.write(f"  Assembled Fragments: {e['fragment_ids']}\n")
+                
+                metrics = ["part_acc", "shape_cd", "rmse_r", "rmse_t"]
+                for k in metrics:
+                    if k in e:
+                        f.write(f"  {k.upper()}: {e[k]}\n")
+                
+                if "part_cd" in e:
+                    f.write("\n  Per-Fragment Chamfer Distances:\n")
+                    for g, cd in e["part_cd"].items():
+                        correct = e.get("part_correct", {}).get(g, False)
+                        status = "OK" if correct else "FAIL"
+                        f.write(f"    Frag {g}: CD={cd:.6f} [{status}]\n")
+                f.write("\n")
 
-    # Fallback: generate random points for visualization
-    print("Using random point clouds for visualization (no data loaded)")
-    return {i: np.random.randn(500, 3) * 0.1 for i in range(10)}
+    print(f"[VIZ] text -> {out}")
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Visualize search experiment traces")
-    parser.add_argument("--trace_path", type=str, required=True, help="Path to trace JSON file")
-    parser.add_argument("--data_root", type=str, default=None, help="Path to dataset for point clouds")
-    parser.add_argument("--output_dir", type=str, default="viz_output/", help="Output directory")
-    parser.add_argument("--sample_idx", type=int, default=0, help="Which sample to visualize")
-    parser.add_argument("--fps", type=int, default=4, help="FPS for GIF/MP4")
-    args = parser.parse_args()
-
-    os.makedirs(args.output_dir, exist_ok=True)
-
-    # Load traces
-    traces = load_traces(args.trace_path)
-    grouped = group_traces_by_sample(traces)
-
-    if args.sample_idx not in grouped:
-        print(f"Sample {args.sample_idx} not found in traces. Available: {list(grouped.keys())}")
-        return
-
-    sample_traces = grouped[args.sample_idx]
-    tree_data = build_tree_structure(sample_traces)
-
-    # Load fragment point clouds
-    if args.data_root:
-        fragment_points = load_fragment_points_from_data(args.data_root, args.sample_idx)
-    else:
-        fragment_points = {i: np.random.randn(500, 3) * 0.1 for i in range(10)}
-
-    # Determine reference index
-    consensus = tree_data["consensus"]
-    if consensus:
-        consensus_frags = consensus.get("consensus_fragments", [])
-        ref_idx = consensus_frags[0] if consensus_frags else 0
-    else:
-        ref_idx = 0
-
-    # 1. Tree Diagram
-    tree_path = os.path.join(args.output_dir, f"tree_sample_{args.sample_idx}.png")
-    draw_tree_diagram(tree_data, tree_path)
-
-    # 2. Assembly GIF
-    gif_path = os.path.join(args.output_dir, f"assembly_sample_{args.sample_idx}.gif")
-    create_assembly_gif(tree_data, fragment_points, ref_idx, gif_path, fps=args.fps)
-
-    # 3. Assembly MP4
-    mp4_path = os.path.join(args.output_dir, f"assembly_sample_{args.sample_idx}.mp4")
-    create_assembly_mp4(tree_data, fragment_points, ref_idx, mp4_path, fps=args.fps)
-
-    # 4. Summary report
-    summary_path = os.path.join(args.output_dir, f"summary_sample_{args.sample_idx}.txt")
-
-    mcts_steps = [t for t in sample_traces if t["type"] == "mcts_step"]
-    consensus_entries = [t for t in sample_traces if t["type"] == "mcts_consensus"]
-    fm_entries = [t for t in sample_traces if t["type"] == "flow_matching_result"]
-    anncur_entries = [t for t in sample_traces if t["type"] == "anncur_search"]
-
-    with open(summary_path, "w") as f:
-        f.write(f"=== Search Trace Summary (Sample {args.sample_idx}) ===\n\n")
-
-        if len(anncur_entries) > 0:
-            f.write("ANNCUR Search Entries:\n")
-            for entry in anncur_entries:
-                f.write(f"  Query fragment: {entry['query_fragment']}\n")
-                f.write(f"  Selected Top-K: {entry['selected_top_k']}\n")
-                f.write(f"  Top-K Scores: {entry['top_k_scores']}\n\n")
-
-        if len(mcts_steps) > 0:
-            f.write("MCTS Expansion Scores:\n")
-
-            for entry in mcts_steps:
-                f.write(
-                    f"  Step {entry['step']} | Beam {entry['beam_id']} | "
-                    f"Current fragments: {entry['selected_fragments']}\n"
-                )
-
-                if "candidate_anncur_scores" in entry:
-                    f.write(f"    ANNCUR scores: {entry['candidate_anncur_scores']}\n")
-
-                if "candidate_tree_scores" in entry:
-                    f.write(f"    Tree scores: {entry['candidate_tree_scores']}\n")
-
-                if "candidate_combined_scores" in entry:
-                    f.write(f"    Combined scores: {entry['candidate_combined_scores']}\n")
-
-                if "candidate_poses" in entry:
-                    f.write("    First pose estimates:\n")
-                    for frag_id, pose in entry["candidate_poses"].items():
-                        f.write(f"      Fragment {frag_id}: {pose}\n")
-
-                f.write("\n")
-
-        if len(consensus_entries) > 0:
-            consensus = consensus_entries[0]
-
-            f.write("MCTS Consensus:\n")
-            f.write(f"  Beam paths: {consensus['beam_paths']}\n")
-            f.write(f"  Beam scores: {consensus['beam_scores']}\n")
-            f.write(f"  Vote counts: {consensus['frag_vote_counts']}\n")
-            f.write(f"  Threshold: {consensus['consensus_threshold']}\n")
-            f.write(f"  Consensus fragments: {consensus['consensus_fragments']}\n")
-
-            if "consensus_poses" in consensus:
-                f.write("  Consensus first poses:\n")
-                for frag_id, pose in consensus["consensus_poses"].items():
-                    f.write(f"    Fragment {frag_id}: {pose}\n")
-
-            f.write("\n")
-
-        if len(fm_entries) > 0:
-            fm = fm_entries[0]
-
-            f.write("Flow Matching Result:\n")
-            f.write(f"  Fragments: {fm['fragment_ids']}\n")
-            f.write("  Initial poses:\n")
-
-            for frag_id, pose in fm["initial_poses"].items():
-                f.write(f"    Fragment {frag_id}: {pose}\n")
-
-            f.write("  Final poses:\n")
-
-            for frag_id, pose in fm["final_poses"].items():
-                f.write(f"    Fragment {frag_id}: {pose}\n")
-
-            f.write("  GT poses:\n")
-
-            for frag_id, pose in fm["gt_poses"].items():
-                f.write(f"    Fragment {frag_id}: {pose}\n")
-
-    print(f"Summary saved to {summary_path}")
-    print(f"\nAll outputs saved to: {args.output_dir}")
+    ap = argparse.ArgumentParser(description="Visualise GARF search traces")
+    ap.add_argument("--trace_path", required=True)
+    ap.add_argument("--output_dir", default="viz_output")
+    ap.add_argument("--sample_idx", type=int, default=0)
+    ap.add_argument("--fps", type=int, default=4)
+    ap.add_argument("--orbit_frames", type=int, default=36)
+    ap.add_argument("--pottery_dir", default=None)
+    a = ap.parse_args()
+    
+    os.makedirs(a.output_dir, exist_ok=True)
+    
+    cfg, entries = split_cfg(load(a.trace_path))
+    g = group(entries)
+    
+    if a.sample_idx not in g:
+        raise KeyError(f"Sample {a.sample_idx} not found in trace. Available: {sorted(g.keys())}")
+        
+    s = g[a.sample_idx]
+    
+    fm = next((e for e in s if e["type"] == "flow_matching_result"), None)
+    if fm is None:
+        raise RuntimeError("Sample has no flow_matching_result entry")
+        
+    dk = dict(cfg["dataset"])
+    if a.pottery_dir:
+        dk["pottery_dir"] = a.pottery_dir
+        
+    frags, scales, name = real_fragments(dk, fm["dataset_index"])
+    print(f"[VIZ] {name}: Regenerated {len(frags)} fragments")
+    
+    ref = fm["fragment_ids"][0]
+    mode = cfg["eval"].get("search_mode", "search")
+    
+    o = lambda fn: os.path.join(a.output_dir, fn)
+    st = f"sample_{a.sample_idx}"
+    
+    draw_tree(s, o(f"tree_{st}.png"), f"{name} -- {mode}")
+    draw_cur(s, o(f"cur_{st}.png"), f"{name} -- CUR Rounds")
+    draw_plateau(s, o(f"plateau_{st}.png"), f"{name} -- FM Plateau")
+    
+    media(s, frags, scales, ref, 
+          o(f"assembly_{st}.gif"), 
+          o(f"assembly_{st}.mp4"),
+          a.fps, a.orbit_frames)
+          
+    summary(s, name, o(f"summary_{st}.txt"))
 
 
 if __name__ == "__main__":
