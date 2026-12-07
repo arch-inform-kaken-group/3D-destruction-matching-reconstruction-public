@@ -55,6 +55,12 @@ test inference is run on 10 held-out pots, and render reconstruction videos.
 
 </br>
 
+## **Pipeline & architecture diagrams:**
+
+<p align="center">
+  <img src="media/Search_Reconstruction_Diagrams.png" alt="Destruction Pipeline" width="48%" />
+</p>
+
 # Usage
 
 ## 1. Environment Setup
