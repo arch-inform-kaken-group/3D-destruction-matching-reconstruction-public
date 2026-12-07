@@ -26,13 +26,13 @@ test inference is run on 10 held-out pots, and render reconstruction videos.
 <table align="center">
   <tr>
     <td width="33%">
-      <video src="https://github.com/user-attachments/assets/c00da6dd-b0cf-4cd5-84c8-966efd6ca2ea" controls></video>
+      <video src="https://github.com/user-attachments/assets/57ad3360-a0b6-408f-a30c-be1f1cc7cdeb" controls></video>
     </td>
     <td width="33%">
-      <video src="https://github.com/user-attachments/assets/c9216f4f-7705-4d53-b45a-430b207d035f" controls></video>
+      <video src="https://github.com/user-attachments/assets/9e5bd382-802d-46c1-912e-332ca1d71ac6" controls></video>
     </td>
     <td width="33%">
-      <video src="https://github.com/user-attachments/assets/fdb8c404-9ab9-4f0a-89bc-8a3343c2b941" controls></video>
+      <video src="https://github.com/user-attachments/assets/cae25293-2382-4710-97e6-018959258d59" controls></video>
     </td>
   </tr>
 </table>
